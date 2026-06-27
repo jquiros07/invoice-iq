@@ -6,6 +6,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as apigateway from 'aws-cdk-lib/aws-apigateway';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
+import * as path from 'path';
 
 interface ApiConstructProps {
   bucket: s3.Bucket;
@@ -25,7 +26,7 @@ export class ApiConstruct extends Construct {
     const apiLambda = new lambda.Function(this, 'ApiLambda', {
       runtime: lambda.Runtime.NODEJS_24_X,
       handler: 'handler.handler',
-      code: lambda.Code.fromAsset('../api/dist'),
+      code: lambda.Code.fromAsset(path.join(__dirname, '../../../api/dist')),
       timeout: cdk.Duration.seconds(30),
       tracing: lambda.Tracing.ACTIVE,
       environment: {
@@ -46,7 +47,7 @@ export class ApiConstruct extends Construct {
     }));
 
     apiLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['cognito-idp:SignUp'],
+      actions: ['cognito-idp:SignUp', 'cognito-idp:InitiateAuth'],
       resources: [userPool.userPoolArn],
     }));
 
@@ -76,6 +77,7 @@ export class ApiConstruct extends Construct {
     const lambdaIntegration = new apigateway.LambdaIntegration(apiLambda);
 
     api.root.addResource('register').addMethod('POST', lambdaIntegration);
+    api.root.addResource('login').addMethod('POST', lambdaIntegration);
 
     const invoicesResource = api.root.addResource('invoices');
     invoicesResource.addMethod('GET', lambdaIntegration, withAuth);

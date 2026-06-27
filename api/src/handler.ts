@@ -4,7 +4,7 @@ import { DynamoDBDocumentClient, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { SESClient, VerifyEmailIdentityCommand } from '@aws-sdk/client-ses';
-import { CognitoIdentityProviderClient, SignUpCommand } from '@aws-sdk/client-cognito-identity-provider';
+import { CognitoIdentityProviderClient, SignUpCommand, InitiateAuthCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 
@@ -18,6 +18,11 @@ const registerSchema = z.object({
   email: z.string().email(),
   password: z.string().min(8),
   name: z.string().min(1),
+});
+
+const loginSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(1),
 });
 
 const ALLOWED_CONTENT_TYPES = new Set([
@@ -45,6 +50,12 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
   try {
     if (httpMethod === 'POST' && path.toLowerCase() === '/register') {
       const result = await register(event);
+      console.log('[api] response', { requestId, statusCode: result.statusCode });
+      return result;
+    }
+
+    if (httpMethod === 'POST' && path.toLowerCase() === '/login') {
+      const result = await login(event);
       console.log('[api] response', { requestId, statusCode: result.statusCode });
       return result;
     }
@@ -111,13 +122,46 @@ const register = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyRes
       ],
     });
 
-  await cognito.send(cognitoSignUpCommand);
+  try {
+    await cognito.send(cognitoSignUpCommand);
+  } catch (err) {
+    if (err instanceof Error && err.name === 'UsernameExistsException') {
+      return response(409, { message: 'An account with this email already exists.' });
+    }
+    throw err;
+  }
 
   console.log('[api] verifying email with SES', { email });
   await ses.send(new VerifyEmailIdentityCommand({ EmailAddress: email }));
 
   console.log('[api] registration complete', { email });
   return response(200, { message: 'Registration successful. Please check your email to confirm your account.' });
+};
+
+const login = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
+  const parsed = loginSchema.safeParse(JSON.parse(event.body ?? '{}'));
+
+  if (!parsed.success) {
+    return response(400, { message: 'Validation failed', errors: parsed.error.flatten().fieldErrors });
+  }
+
+  const { email, password } = parsed.data;
+
+  console.log('[api] login attempt', { email });
+
+  const result = await cognito.send(new InitiateAuthCommand({
+    AuthFlow: 'USER_PASSWORD_AUTH',
+    ClientId: COGNITO_CLIENT_ID,
+    AuthParameters: { USERNAME: email, PASSWORD: password },
+  }));
+
+  const token = result.AuthenticationResult?.IdToken;
+  if (!token) {
+    return response(401, { message: 'Authentication failed' });
+  }
+
+  console.log('[api] login successful', { email });
+  return response(200, { token });
 };
 
 const listInvoices = async (userId: string): Promise<APIGatewayProxyResult> => {

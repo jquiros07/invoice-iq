@@ -7,6 +7,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaEventSources from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
+import * as path from 'path';
 
 interface ProcessorConstructProps {
   bucket: s3.Bucket;
@@ -25,7 +26,7 @@ export class ProcessorConstruct extends Construct {
     const processorLambda = new lambda.Function(this, 'InvoiceProcessor', {
       runtime: lambda.Runtime.NODEJS_24_X,
       handler: 'invoice-processor.handler',
-      code: lambda.Code.fromAsset('../jobs/dist'),
+      code: lambda.Code.fromAsset(path.join(__dirname, '../../../jobs/dist')),
       timeout: cdk.Duration.seconds(60),
       environment: {
         TABLE_NAME: table.tableName,
@@ -44,7 +45,7 @@ export class ProcessorConstruct extends Construct {
     }));
 
     processorLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['dynamodb:PutItem'],
+      actions: ['dynamodb:PutItem', 'dynamodb:GetItem'],
       resources: [table.tableArn],
     }));
 
@@ -55,7 +56,7 @@ export class ProcessorConstruct extends Construct {
 
     processorLambda.addToRolePolicy(new iam.PolicyStatement({
       actions: ['bedrock:InvokeModel'],
-      resources: [`arn:aws:bedrock:${cdk.Stack.of(this).region}::foundation-model/anthropic.claude-3-haiku-20240307-v1:0`],
+      resources: [`arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0`],
     }));
 
     processorLambda.addToRolePolicy(new iam.PolicyStatement({

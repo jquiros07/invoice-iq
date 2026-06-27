@@ -1,7 +1,7 @@
 import { SQSEvent } from 'aws-lambda';
 import { TextractClient, AnalyzeDocumentCommand, Block } from '@aws-sdk/client-textract';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, PutCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
 import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
 import { S3Client, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { SESClient, SendEmailCommand } from '@aws-sdk/client-ses';
@@ -15,10 +15,16 @@ const s3 = new S3Client({});
 const ses = new SESClient({});
 const cognito = new CognitoIdentityProviderClient({});
 
-const TABLE_NAME = process.env.TABLE_NAME!;
-const FROM_EMAIL = process.env.FROM_EMAIL!;
-const USER_POOL_ID = process.env.USER_POOL_ID!;
-const BEDROCK_MODEL_ID = 'anthropic.claude-3-haiku-20240307-v1:0';
+const requireEnv = (name: string): string => {
+  const value = process.env[name];
+  if (!value) throw new Error(`Missing required environment variable: ${name}`);
+  return value;
+};
+
+const TABLE_NAME = requireEnv('TABLE_NAME');
+const FROM_EMAIL = requireEnv('FROM_EMAIL');
+const USER_POOL_ID = requireEnv('USER_POOL_ID');
+const BEDROCK_MODEL_ID = 'amazon.nova-lite-v1:0';
 const MAX_FILE_SIZE_MB = 10;
 
 const INVOICE_QUERIES = [
@@ -55,6 +61,11 @@ export const handler = async (event: SQSEvent): Promise<void> => {
     try {
       const s3Event = JSON.parse(sqsRecord.body);
 
+      if (!Array.isArray(s3Event.Records)) {
+        console.log('[processor] skipping non-S3 event message', { messageId });
+        continue;
+      }
+
       for (const s3Record of s3Event.Records) {
         const bucket = s3Record.s3.bucket.name;
         const key = decodeURIComponent(s3Record.s3.object.key.replace(/\+/g, ' '));
@@ -64,6 +75,16 @@ export const handler = async (event: SQSEvent): Promise<void> => {
         console.log('[processor] extracted s3 object', { bucket, key, userId, invoiceId });
 
         userEmail = await getUserEmail(userId);
+
+        const existing = await dynamo.send(new GetCommand({
+          TableName: TABLE_NAME,
+          Key: { pk: `USER#${userId}`, sk: `INVOICE#${invoiceId}` },
+        }));
+
+        if (existing.Item) {
+          console.log('[processor] invoice already processed, skipping', { invoiceId });
+          continue;
+        }
 
         const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
         const sizeMB = (head.ContentLength ?? 0) / (1024 * 1024);
@@ -81,9 +102,14 @@ export const handler = async (event: SQSEvent): Promise<void> => {
         console.log('[processor] extracted fields', { invoiceId, fields });
         console.log('[processor] extracted line items', { invoiceId, count: lineItems.length });
 
-        const insights = await analyzeWithBedrock(invoiceId, fields, lineItems);
-
-        console.log('[processor] bedrock insights ready', { invoiceId, insights });
+        let insights: InvoiceInsights;
+        try {
+          insights = await analyzeWithBedrock(invoiceId, fields, lineItems);
+          console.log('[processor] bedrock insights ready', { invoiceId, insights });
+        } catch (bedrockErr) {
+          console.warn('[processor] bedrock unavailable, skipping insights', { invoiceId, bedrockErr });
+          insights = { category: 'Unknown', summary: 'AI analysis unavailable.', anomalies: [], keyInsights: [] };
+        }
 
         await storeInvoice({ userId, invoiceId, key, insights });
 
@@ -258,11 +284,15 @@ Respond ONLY with a valid JSON object with this exact shape:
     }),
   );
 
-  const text = result.output?.message?.content?.[0]?.text ?? '{}';
+  const text = result.output?.message?.content?.[0]?.text ?? '';
 
   console.log('[bedrock] raw response', { invoiceId, text });
 
-  return JSON.parse(text) as InvoiceInsights;
+  try {
+    return JSON.parse(text) as InvoiceInsights;
+  } catch {
+    throw new Error(`Bedrock returned invalid JSON for invoice ${invoiceId}: ${text}`);
+  }
 };
 
 const storeInvoice = async (params: {
