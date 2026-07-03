@@ -2,7 +2,6 @@ import { SQSEvent } from 'aws-lambda';
 import { TextractClient, AnalyzeDocumentCommand, Block } from '@aws-sdk/client-textract';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
-import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
 import { S3Client, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { SESClient, SendEmailCommand } from '@aws-sdk/client-ses';
 import { CognitoIdentityProviderClient, AdminGetUserCommand } from '@aws-sdk/client-cognito-identity-provider';
@@ -10,7 +9,6 @@ import { successTemplate, failureTemplate } from './email-templates';
 
 const textract = new TextractClient({});
 const dynamo = DynamoDBDocumentClient.from(new DynamoDBClient({}));
-const bedrock = new BedrockRuntimeClient({});
 const s3 = new S3Client({});
 const ses = new SESClient({});
 const cognito = new CognitoIdentityProviderClient({});
@@ -24,7 +22,6 @@ const requireEnv = (name: string): string => {
 const TABLE_NAME = requireEnv('TABLE_NAME');
 const FROM_EMAIL = requireEnv('FROM_EMAIL');
 const USER_POOL_ID = requireEnv('USER_POOL_ID');
-const BEDROCK_MODEL_ID = 'amazon.nova-lite-v1:0';
 const MAX_FILE_SIZE_MB = 10;
 
 const INVOICE_QUERIES = [
@@ -102,14 +99,8 @@ export const handler = async (event: SQSEvent): Promise<void> => {
         console.log('[processor] extracted fields', { invoiceId, fields });
         console.log('[processor] extracted line items', { invoiceId, count: lineItems.length });
 
-        let insights: InvoiceInsights;
-        try {
-          insights = await analyzeWithBedrock(invoiceId, fields, lineItems);
-          console.log('[processor] bedrock insights ready', { invoiceId, insights });
-        } catch (bedrockErr) {
-          console.warn('[processor] bedrock unavailable, skipping insights', { invoiceId, bedrockErr });
-          insights = { category: 'Unknown', summary: 'AI analysis unavailable.', anomalies: [], keyInsights: [] };
-        }
+        const insights = analyzeInvoiceInsights(invoiceId, fields, lineItems);
+        console.log('[processor] insights ready', { invoiceId, insights });
 
         await storeInvoice({ userId, invoiceId, key, insights });
 
@@ -253,46 +244,73 @@ const getCellText = (cell: Block, blockMap: Map<string | undefined, Block>): str
   );
 };
 
-const analyzeWithBedrock = async (
+const CATEGORY_KEYWORDS: [RegExp, string][] = [
+  [/aws|azure|google cloud|gcp|digitalocean|vercel|cloudflare|heroku|hosting|domain/i, 'Cloud Infrastructure'],
+  [/slack|notion|figma|jira|atlassian|github|gitlab|zoom|dropbox|salesforce|hubspot|saas|subscription|software license/i, 'Software Subscriptions'],
+  [/consulting|contractor|freelance|professional services|staffing/i, 'Contractors & Consulting'],
+  [/legal|attorney|law firm|audit|accounting firm/i, 'Legal & Professional Services'],
+  [/ads|advertising|marketing/i, 'Marketing & Advertising'],
+  [/payroll|benefits|health insurance/i, 'Payroll & Benefits'],
+  [/office|supplies|stationery|rent|lease|electric|gas company|water|utility|utilities/i, 'Office & Facilities'],
+  [/flight|hotel|airline|uber|lyft|taxi|travel/i, 'Travel & Entertainment'],
+  [/laptop|monitor|hardware|equipment/i, 'Equipment & Hardware'],
+];
+
+const parseAmount = (value: string | undefined): number | null => {
+  if (!value) return null;
+  const num = parseFloat(value.replace(/[^0-9.-]/g, ''));
+  return Number.isFinite(num) ? num : null;
+};
+
+const guessCategory = (vendorName: string | undefined): string => {
+  if (!vendorName) return 'Uncategorized';
+  return CATEGORY_KEYWORDS.find(([pattern]) => pattern.test(vendorName))?.[1] ?? 'Uncategorized';
+};
+
+const analyzeInvoiceInsights = (
   invoiceId: string,
   fields: Record<string, string>,
   lineItems: Record<string, string>[],
-): Promise<InvoiceInsights> => {
-  console.log('[bedrock] invoking model', { invoiceId, modelId: BEDROCK_MODEL_ID });
+): InvoiceInsights => {
+  console.log('[insights] computing rule-based insights', { invoiceId });
 
-  const prompt = `You are an invoice analysis expert. Given the following invoice data, provide a structured analysis.
+  const vendor = fields['What is the vendor name?'];
+  const dueDate = fields['What is the due date?'];
+  const total = parseAmount(fields['What is the total amount due?']);
+  const subtotal = parseAmount(fields['What is the subtotal?']);
+  const tax = parseAmount(fields['What is the tax amount?']);
 
-Invoice fields:
-${JSON.stringify(fields, null, 2)}
+  const anomalies: string[] = [];
 
-Line items:
-${JSON.stringify(lineItems, null, 2)}
-
-Respond ONLY with a valid JSON object with this exact shape:
-{
-  "category": "string (e.g. SaaS, Utilities, Travel, Office Supplies)",
-  "summary": "string (one sentence describing the invoice)",
-  "anomalies": ["string"] (empty array if none — e.g. subtotal does not match sum of line items),
-  "keyInsights": ["string"] (2-4 notable observations)
-}`;
-
-  const result = await bedrock.send(
-    new ConverseCommand({
-      modelId: BEDROCK_MODEL_ID,
-      messages: [{ role: 'user', content: [{ text: prompt }] }],
-      inferenceConfig: { maxTokens: 512, temperature: 0 },
-    }),
-  );
-
-  const text = result.output?.message?.content?.[0]?.text ?? '';
-
-  console.log('[bedrock] raw response', { invoiceId, text });
-
-  try {
-    return JSON.parse(text) as InvoiceInsights;
-  } catch {
-    throw new Error(`Bedrock returned invalid JSON for invoice ${invoiceId}: ${text}`);
+  if (subtotal !== null && tax !== null && total !== null && Math.abs(subtotal + tax - total) > 0.01) {
+    anomalies.push(`Subtotal (${subtotal.toFixed(2)}) plus tax (${tax.toFixed(2)}) does not match total (${total.toFixed(2)}).`);
   }
+
+  const amountKey = lineItems[0] && Object.keys(lineItems[0]).find((h) => /amount|total|price/i.test(h));
+
+  if (amountKey && subtotal !== null) {
+    const lineItemSum = lineItems.reduce((sum, item) => sum + (parseAmount(item[amountKey]) ?? 0), 0);
+    if (Math.abs(lineItemSum - subtotal) > 0.01) {
+      anomalies.push(`Line items sum to ${lineItemSum.toFixed(2)}, which does not match the subtotal (${subtotal.toFixed(2)}).`);
+    }
+  }
+
+  const keyInsights: string[] = [];
+  if (lineItems.length > 0) {
+    keyInsights.push(`Invoice contains ${lineItems.length} line item${lineItems.length === 1 ? '' : 's'}.`);
+  }
+  if (dueDate) {
+    keyInsights.push(`Payment due ${dueDate}.`);
+  }
+  if (total !== null) {
+    keyInsights.push(`Total amount due is ${total.toFixed(2)}.`);
+  }
+
+  const summary = vendor && total !== null
+    ? `Invoice from ${vendor} for ${total.toFixed(2)}${dueDate ? `, due ${dueDate}` : ''}.`
+    : 'Invoice processed; insufficient data for a detailed summary.';
+
+  return { category: guessCategory(vendor), summary, anomalies, keyInsights };
 };
 
 const storeInvoice = async (params: {

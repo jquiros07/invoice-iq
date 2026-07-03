@@ -55,11 +55,6 @@ export class ProcessorConstruct extends Construct {
     }));
 
     processorLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['bedrock:InvokeModel'],
-      resources: [`arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0`],
-    }));
-
-    processorLambda.addToRolePolicy(new iam.PolicyStatement({
       actions: ['ses:SendEmail'],
       resources: ['*'],
     }));
