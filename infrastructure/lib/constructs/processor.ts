@@ -15,13 +15,14 @@ interface ProcessorConstructProps {
   table: dynamodb.Table;
   userPool: cognito.UserPool;
   fromEmail: string;
+  maxReceiveCount: number;
 }
 
 export class ProcessorConstruct extends Construct {
   constructor(scope: Construct, id: string, props: ProcessorConstructProps) {
     super(scope, id);
 
-    const { bucket, queue, table, userPool, fromEmail } = props;
+    const { bucket, queue, table, userPool, fromEmail, maxReceiveCount } = props;
 
     const processorLambda = new lambda.Function(this, 'InvoiceProcessor', {
       runtime: lambda.Runtime.NODEJS_24_X,
@@ -32,6 +33,7 @@ export class ProcessorConstruct extends Construct {
         TABLE_NAME: table.tableName,
         FROM_EMAIL: fromEmail,
         USER_POOL_ID: userPool.userPoolId,
+        MAX_RECEIVE_COUNT: maxReceiveCount.toString(),
       },
     });
 

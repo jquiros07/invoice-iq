@@ -5,10 +5,13 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import { Construct } from 'constructs';
 
+const MAX_RECEIVE_COUNT = 3;
+
 export class StorageConstruct extends Construct {
   public readonly bucket: s3.Bucket;
   public readonly queue: sqs.Queue;
   public readonly table: dynamodb.Table;
+  public readonly maxReceiveCount = MAX_RECEIVE_COUNT;
 
   constructor(scope: Construct, id: string) {
     super(scope, id);
@@ -19,7 +22,7 @@ export class StorageConstruct extends Construct {
 
     this.queue = new sqs.Queue(this, 'InvoiceProcessingQueue', {
       visibilityTimeout: cdk.Duration.seconds(60),
-      deadLetterQueue: { queue: dlq, maxReceiveCount: 3 },
+      deadLetterQueue: { queue: dlq, maxReceiveCount: MAX_RECEIVE_COUNT },
     });
 
     this.bucket = new s3.Bucket(this, 'InvoiceBucket', {

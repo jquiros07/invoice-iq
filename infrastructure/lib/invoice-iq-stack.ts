@@ -26,6 +26,7 @@ export class InvoiceIqStack extends cdk.Stack {
       table: storage.table,
       userPool: auth.userPool,
       fromEmail,
+      maxReceiveCount: storage.maxReceiveCount,
     });
 
     const api = new ApiConstruct(this, 'Api', {

@@ -22,6 +22,7 @@ const requireEnv = (name: string): string => {
 const TABLE_NAME = requireEnv('TABLE_NAME');
 const FROM_EMAIL = requireEnv('FROM_EMAIL');
 const USER_POOL_ID = requireEnv('USER_POOL_ID');
+const MAX_RECEIVE_COUNT = Number(requireEnv('MAX_RECEIVE_COUNT'));
 const MAX_FILE_SIZE_MB = 10;
 
 const INVOICE_QUERIES = [
@@ -113,7 +114,10 @@ export const handler = async (event: SQSEvent): Promise<void> => {
     } catch (error) {
       console.error('[processor] failed to process message', { messageId, error });
 
-      if (userEmail) {
+      const receiveCount = Number(sqsRecord.attributes.ApproximateReceiveCount);
+      const isFinalAttempt = receiveCount >= MAX_RECEIVE_COUNT;
+
+      if (userEmail && isFinalAttempt) {
         const reason = error instanceof Error ? error.message : 'An unexpected error occurred.';
         await sendFailureEmail(userEmail, invoiceId, reason).catch((emailErr) =>
           console.error('[ses] failed to send failure email', { emailErr }),
@@ -245,15 +249,15 @@ const getCellText = (cell: Block, blockMap: Map<string | undefined, Block>): str
 };
 
 const CATEGORY_KEYWORDS: [RegExp, string][] = [
-  [/aws|azure|google cloud|gcp|digitalocean|vercel|cloudflare|heroku|hosting|domain/i, 'Cloud Infrastructure'],
-  [/slack|notion|figma|jira|atlassian|github|gitlab|zoom|dropbox|salesforce|hubspot|saas|subscription|software license/i, 'Software Subscriptions'],
-  [/consulting|contractor|freelance|professional services|staffing/i, 'Contractors & Consulting'],
-  [/legal|attorney|law firm|audit|accounting firm/i, 'Legal & Professional Services'],
-  [/ads|advertising|marketing/i, 'Marketing & Advertising'],
-  [/payroll|benefits|health insurance/i, 'Payroll & Benefits'],
-  [/office|supplies|stationery|rent|lease|electric|gas company|water|utility|utilities/i, 'Office & Facilities'],
-  [/flight|hotel|airline|uber|lyft|taxi|travel/i, 'Travel & Entertainment'],
-  [/laptop|monitor|hardware|equipment/i, 'Equipment & Hardware'],
+  [/\baws\b|azure|google cloud|\bgcp\b|digitalocean|vercel|netlify|cloudflare|heroku|linode|render|railway|fastly|akamai|hosting|domain registrar|\bcdn\b/i, 'Cloud Infrastructure'],
+  [/slack|notion|figma|jira|atlassian|confluence|trello|asana|monday\.com|github|gitlab|bitbucket|zoom|dropbox|\bbox\b|salesforce|hubspot|jetbrains|intellij|microsoft 365|office 365|google workspace|adobe|canva|miro|airtable|zendesk|intercom|docusign|calendly|1password|lastpass|\bokta\b|datadog|sentry|new relic|pagerduty|twilio|sendgrid|mailchimp|stripe|quickbooks|\bxero\b|zapier|loom|linear|clickup|anthropic|claude|openai|chatgpt|saas|subscription|software license/i, 'Software Subscriptions'],
+  [/consulting|contractor|freelance|professional services|staffing|upwork|fiverr|toptal/i, 'Contractors & Consulting'],
+  [/legal|attorney|law firm|\baudit\b|accounting firm|notary|patent/i, 'Legal & Professional Services'],
+  [/google ads|facebook ads|meta ads|linkedin ads|twitter ads|\bads\b|advertising|marketing|semrush|ahrefs|hootsuite|buffer/i, 'Marketing & Advertising'],
+  [/payroll|benefits|health insurance|\bgusto\b|\badp\b|rippling|justworks|trinet/i, 'Payroll & Benefits'],
+  [/office|supplies|stationery|\brent\b|lease|electric|gas company|water|utility|utilities|wework|regus|internet service|comcast|verizon|at&t/i, 'Office & Facilities'],
+  [/flight|hotel|airline|uber|lyft|taxi|travel|airbnb|expedia|marriott|hilton|delta air|united air|southwest/i, 'Travel & Entertainment'],
+  [/laptop|monitor|hardware|equipment|\bdell\b|apple store|lenovo|\bhp\b|cisco|logitech/i, 'Equipment & Hardware'],
 ];
 
 const parseAmount = (value: string | undefined): number | null => {
