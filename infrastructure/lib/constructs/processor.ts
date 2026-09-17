@@ -16,13 +16,14 @@ interface ProcessorConstructProps {
   userPool: cognito.UserPool;
   fromEmail: string;
   maxReceiveCount: number;
+  geminiApiKey: string;
 }
 
 export class ProcessorConstruct extends Construct {
   constructor(scope: Construct, id: string, props: ProcessorConstructProps) {
     super(scope, id);
 
-    const { bucket, queue, table, userPool, fromEmail, maxReceiveCount } = props;
+    const { bucket, queue, table, userPool, fromEmail, maxReceiveCount, geminiApiKey } = props;
 
     const processorLambda = new lambda.Function(this, 'InvoiceProcessor', {
       runtime: lambda.Runtime.NODEJS_24_X,
@@ -34,6 +35,7 @@ export class ProcessorConstruct extends Construct {
         FROM_EMAIL: fromEmail,
         USER_POOL_ID: userPool.userPoolId,
         MAX_RECEIVE_COUNT: maxReceiveCount.toString(),
+        GEMINI_API_KEY: geminiApiKey,
       },
     });
 

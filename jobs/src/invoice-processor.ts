@@ -5,6 +5,7 @@ import { DynamoDBDocumentClient, PutCommand, GetCommand } from '@aws-sdk/lib-dyn
 import { S3Client, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { SESClient, SendEmailCommand } from '@aws-sdk/client-ses';
 import { CognitoIdentityProviderClient, AdminGetUserCommand } from '@aws-sdk/client-cognito-identity-provider';
+import { GoogleGenAI, Type } from '@google/genai';
 import { successTemplate, failureTemplate } from './email-templates';
 
 const textract = new TextractClient({});
@@ -24,6 +25,9 @@ const FROM_EMAIL = requireEnv('FROM_EMAIL');
 const USER_POOL_ID = requireEnv('USER_POOL_ID');
 const MAX_RECEIVE_COUNT = Number(requireEnv('MAX_RECEIVE_COUNT'));
 const MAX_FILE_SIZE_MB = 10;
+
+const genAI = new GoogleGenAI({ apiKey: requireEnv('GEMINI_API_KEY') });
+const GEMINI_MODEL = 'gemini-3.6-flash';
 
 const INVOICE_QUERIES = [
   { Text: 'What is the invoice number?' },
@@ -100,7 +104,7 @@ export const handler = async (event: SQSEvent): Promise<void> => {
         console.log('[processor] extracted fields', { invoiceId, fields });
         console.log('[processor] extracted line items', { invoiceId, count: lineItems.length });
 
-        const insights = analyzeInvoiceInsights(invoiceId, fields, lineItems);
+        const insights = await analyzeInvoiceInsights(invoiceId, fields, lineItems);
         console.log('[processor] insights ready', { invoiceId, insights });
 
         await storeInvoice({ userId, invoiceId, key, insights });
@@ -248,73 +252,69 @@ const getCellText = (cell: Block, blockMap: Map<string | undefined, Block>): str
   );
 };
 
-const CATEGORY_KEYWORDS: [RegExp, string][] = [
-  [/\baws\b|azure|google cloud|\bgcp\b|digitalocean|vercel|netlify|cloudflare|heroku|linode|render|railway|fastly|akamai|hosting|domain registrar|\bcdn\b/i, 'Cloud Infrastructure'],
-  [/slack|notion|figma|jira|atlassian|confluence|trello|asana|monday\.com|github|gitlab|bitbucket|zoom|dropbox|\bbox\b|salesforce|hubspot|jetbrains|intellij|microsoft 365|office 365|google workspace|adobe|canva|miro|airtable|zendesk|intercom|docusign|calendly|1password|lastpass|\bokta\b|datadog|sentry|new relic|pagerduty|twilio|sendgrid|mailchimp|stripe|quickbooks|\bxero\b|zapier|loom|linear|clickup|anthropic|claude|openai|chatgpt|saas|subscription|software license/i, 'Software Subscriptions'],
-  [/consulting|contractor|freelance|professional services|staffing|upwork|fiverr|toptal/i, 'Contractors & Consulting'],
-  [/legal|attorney|law firm|\baudit\b|accounting firm|notary|patent/i, 'Legal & Professional Services'],
-  [/google ads|facebook ads|meta ads|linkedin ads|twitter ads|\bads\b|advertising|marketing|semrush|ahrefs|hootsuite|buffer/i, 'Marketing & Advertising'],
-  [/payroll|benefits|health insurance|\bgusto\b|\badp\b|rippling|justworks|trinet/i, 'Payroll & Benefits'],
-  [/office|supplies|stationery|\brent\b|lease|electric|gas company|water|utility|utilities|wework|regus|internet service|comcast|verizon|at&t/i, 'Office & Facilities'],
-  [/flight|hotel|airline|uber|lyft|taxi|travel|airbnb|expedia|marriott|hilton|delta air|united air|southwest/i, 'Travel & Entertainment'],
-  [/laptop|monitor|hardware|equipment|\bdell\b|apple store|lenovo|\bhp\b|cisco|logitech/i, 'Equipment & Hardware'],
-];
-
-const parseAmount = (value: string | undefined): number | null => {
-  if (!value) return null;
-  const num = parseFloat(value.replace(/[^0-9.-]/g, ''));
-  return Number.isFinite(num) ? num : null;
+const INSIGHTS_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    category: {
+      type: Type.STRING,
+      description: 'A short spend category for this invoice, e.g. "Cloud Infrastructure", "Software Subscriptions", "Travel & Entertainment", "Office & Facilities", or "Uncategorized" if unclear.',
+    },
+    summary: {
+      type: Type.STRING,
+      description: 'A one-sentence summary of the invoice (vendor, amount, due date if available).',
+    },
+    anomalies: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Inconsistencies or red flags in the invoice data, such as totals that do not add up. Empty array if none found.',
+    },
+    keyInsights: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Notable facts about the invoice, such as the due date, total amount, or line item count.',
+    },
+  },
+  required: ['category', 'summary', 'anomalies', 'keyInsights'],
 };
 
-const guessCategory = (vendorName: string | undefined): string => {
-  if (!vendorName) return 'Uncategorized';
-  return CATEGORY_KEYWORDS.find(([pattern]) => pattern.test(vendorName))?.[1] ?? 'Uncategorized';
-};
-
-const analyzeInvoiceInsights = (
+const analyzeInvoiceInsights = async (
   invoiceId: string,
   fields: Record<string, string>,
   lineItems: Record<string, string>[],
-): InvoiceInsights => {
-  console.log('[insights] computing rule-based insights', { invoiceId });
+): Promise<InvoiceInsights> => {
+  console.log('[gemini] requesting insights', { invoiceId, model: GEMINI_MODEL });
 
-  const vendor = fields['What is the vendor name?'];
-  const dueDate = fields['What is the due date?'];
-  const total = parseAmount(fields['What is the total amount due?']);
-  const subtotal = parseAmount(fields['What is the subtotal?']);
-  const tax = parseAmount(fields['What is the tax amount?']);
+  const prompt = [
+    'You are analyzing an invoice whose fields and line items were extracted via OCR from a scanned document.',
+    'Review the data below and identify the spend category, a one-sentence summary, any anomalies (e.g. totals that do not reconcile), and key insights.',
+    '',
+    'Extracted fields:',
+    JSON.stringify(fields, null, 2),
+    '',
+    'Line items:',
+    JSON.stringify(lineItems, null, 2),
+  ].join('\n');
 
-  const anomalies: string[] = [];
+  const response = await genAI.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: prompt,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: INSIGHTS_RESPONSE_SCHEMA,
+    },
+  });
 
-  if (subtotal !== null && tax !== null && total !== null && Math.abs(subtotal + tax - total) > 0.01) {
-    anomalies.push(`Subtotal (${subtotal.toFixed(2)}) plus tax (${tax.toFixed(2)}) does not match total (${total.toFixed(2)}).`);
+  const text = response.text;
+
+  if (!text) {
+    throw new Error('Gemini returned an empty insights response');
   }
 
-  const amountKey = lineItems[0] && Object.keys(lineItems[0]).find((h) => /amount|total|price/i.test(h));
+  const insights = JSON.parse(text) as InvoiceInsights;
 
-  if (amountKey && subtotal !== null) {
-    const lineItemSum = lineItems.reduce((sum, item) => sum + (parseAmount(item[amountKey]) ?? 0), 0);
-    if (Math.abs(lineItemSum - subtotal) > 0.01) {
-      anomalies.push(`Line items sum to ${lineItemSum.toFixed(2)}, which does not match the subtotal (${subtotal.toFixed(2)}).`);
-    }
-  }
+  console.log('[gemini] insights ready', { invoiceId, insights });
 
-  const keyInsights: string[] = [];
-  if (lineItems.length > 0) {
-    keyInsights.push(`Invoice contains ${lineItems.length} line item${lineItems.length === 1 ? '' : 's'}.`);
-  }
-  if (dueDate) {
-    keyInsights.push(`Payment due ${dueDate}.`);
-  }
-  if (total !== null) {
-    keyInsights.push(`Total amount due is ${total.toFixed(2)}.`);
-  }
-
-  const summary = vendor && total !== null
-    ? `Invoice from ${vendor} for ${total.toFixed(2)}${dueDate ? `, due ${dueDate}` : ''}.`
-    : 'Invoice processed; insufficient data for a detailed summary.';
-
-  return { category: guessCategory(vendor), summary, anomalies, keyInsights };
+  return insights;
 };
 
 const storeInvoice = async (params: {

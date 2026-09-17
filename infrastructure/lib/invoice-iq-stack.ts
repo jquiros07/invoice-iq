@@ -16,6 +16,14 @@ export class InvoiceIqStack extends cdk.Stack {
 
     const fromEmail = fromEmailParam.valueAsString;
 
+    const geminiApiKeyParam = new cdk.CfnParameter(this, 'GeminiApiKey', {
+      type: 'String',
+      description: 'API key for the Gemini API, used to generate invoice insights',
+      noEcho: true,
+    });
+
+    const geminiApiKey = geminiApiKeyParam.valueAsString;
+
     const storage = new StorageConstruct(this, 'Storage');
 
     const auth = new CognitoConstruct(this, 'Auth', { fromEmail });
@@ -27,6 +35,7 @@ export class InvoiceIqStack extends cdk.Stack {
       userPool: auth.userPool,
       fromEmail,
       maxReceiveCount: storage.maxReceiveCount,
+      geminiApiKey,
     });
 
     const api = new ApiConstruct(this, 'Api', {
